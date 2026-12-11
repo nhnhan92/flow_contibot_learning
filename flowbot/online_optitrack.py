@@ -88,12 +88,12 @@ def build_ring_marker_positions(
 
 FLOWBOT_MARKER_POSITIONS_M: Dict[int, Tuple[float, float, float]] = build_ring_marker_positions(
     marker_angles_deg={
-        1: 22.763,
-        2: 97.513,
-        3: -97.607,
-        4: -143.537,
-        5: -22.647,
-        6: 143.513,
+        1: -23.129,
+        2: 95.711,
+        3: 23.129,
+        4: 143.706,
+        5: -97.574,
+        6: -143.692,
     },
     radius_m=0.061225,
     z_offset_m=0.0963,
@@ -428,6 +428,103 @@ class MotiveNatNetReader:
                   "angle convention in build_ring_marker_positions), not an individual marker swap.")
         return errors
 
+    def measure_marker_layout(
+        self,
+        axis_pair: Tuple[int, int] = (1, 2),
+        axis_angle_deg: float = 180.0,
+        n_samples: int = 30,
+        sample_interval_s: float = 0.05,
+        timeout_s: float = 5.0,
+        z_offset_m: float = 0.0963,
+    ) -> Dict[int, float]:
+        """
+        Re-measure the marker layout from live data -- needed whenever the
+        markers' labels no longer match FLOWBOT_MARKER_POSITIONS_M (e.g. after
+        a remount, Motive may give the same physical markers different
+        labels). Doesn't use the existing table at all.
+
+        Each visible marker's angle and radius are measured in the X_local-Y_local
+        plane (live positions, centroid removed, R_MW applied -- no alpha), then
+        all angles are shifted so that the bisector of `axis_pair` sits at
+        `axis_angle_deg` -- this DEFINES the local axes from the actuator
+        geometry (e.g. pair (1, 2) at 180 deg = that pair's bisector points to
+        -X_local). Any remaining rotation of the rig relative to the world is
+        what calibrate_alpha_from_markers then finds as alpha.
+
+        Prints a per-marker table, the detected pairs (each pair should span
+        ~45-48 deg, bisectors ~120 deg apart), and a block to paste over
+        FLOWBOT_MARKER_POSITIONS_M. Returns {marker_id: local angle (deg)}.
+        """
+        def _wrap(a):
+            return (a + 180.0) % 360.0 - 180.0
+
+        collected: Dict[int, list] = {}
+        deadline = time.perf_counter() + timeout_s
+        n_taken = 0
+        while n_taken < n_samples and time.perf_counter() < deadline:
+            markers, _ = self.get_latest_markers()
+            for mid, pos in markers.items():
+                collected.setdefault(mid, []).append(pos)
+            n_taken += 1
+            time.sleep(sample_interval_s)
+
+        seen = sorted(collected)
+        if len(seen) < 3:
+            raise RuntimeError(f"Only {len(seen)} markers seen (need >= 3): {seen}")
+        missing = [m for m in axis_pair if m not in collected]
+        if missing:
+            raise RuntimeError(f"axis_pair marker(s) {missing} not seen (seen: {seen})")
+
+        world_avg = {mid: np.mean(collected[mid], axis=0) for mid in seen}
+        centroid = np.mean(list(world_avg.values()), axis=0)
+        pre = {mid: self.R_MW @ (p - centroid) for mid, p in world_avg.items()}
+        angle = {mid: float(np.degrees(np.arctan2(v[1], v[0]))) for mid, v in pre.items()}
+        radius_mm = {mid: float(np.hypot(v[0], v[1]) * 1000) for mid, v in pre.items()}
+        height_mm = {mid: float(v[2] * 1000) for mid, v in pre.items()}
+
+        a, b = axis_pair
+        bisector = angle[a] + _wrap(angle[b] - angle[a]) / 2.0
+        shift = axis_angle_deg - bisector
+        local = {mid: _wrap(angle[mid] + shift) for mid in seen}
+        mean_radius_m = float(np.mean(list(radius_mm.values()))) / 1000.0
+
+        print(f"[measure] {len(seen)} markers, axis: bisector of pair {axis_pair} -> {axis_angle_deg:g} deg")
+        print(f"{'marker':>8} {'local angle (deg)':>18} {'radius (mm)':>12} {'off-plane (mm)':>15}")
+        for mid in seen:
+            print(f"{'#' + str(mid):>8} {local[mid]:18.2f} {radius_mm[mid]:12.2f} {height_mm[mid]:15.2f}")
+        if max(abs(h) for h in height_mm.values()) > 5.0:
+            print("[measure] WARNING: a marker is >5 mm off the ring plane -- check that all of "
+                  "these markers are on the tip ring and the rig was still while measuring.")
+
+        # Pairs = mutual nearest neighbours by angle (expected: three pairs).
+        def _nearest(m):
+            return min((o for o in seen if o != m), key=lambda o: abs(_wrap(local[o] - local[m])))
+        pairs = sorted({tuple(sorted((m, _nearest(m)))) for m in seen if _nearest(_nearest(m)) == m})
+        bisectors = []
+        for p, q in pairs:
+            span = abs(_wrap(local[q] - local[p]))
+            bis = _wrap(local[p] + _wrap(local[q] - local[p]) / 2.0)
+            bisectors.append(bis)
+            print(f"[measure] pair ({p}, {q}): span {span:.1f} deg, bisector {bis:.1f} deg")
+        if len(bisectors) == 3:
+            b_sorted = sorted(bisectors)
+            gaps = [_wrap(b_sorted[(i + 1) % 3] - b_sorted[i]) % 360.0 for i in range(3)]
+            print(f"[measure] bisector spacing: {', '.join(f'{g:.1f}' for g in gaps)} deg (expect ~120)")
+        if tuple(sorted(axis_pair)) not in pairs:
+            print(f"[measure] WARNING: {axis_pair} is not a detected pair -- check the labels / axis_pair.")
+
+        print("\n# ---- paste over FLOWBOT_MARKER_POSITIONS_M in flowbot/online_optitrack.py ----")
+        print("FLOWBOT_MARKER_POSITIONS_M: Dict[int, Tuple[float, float, float]] = build_ring_marker_positions(")
+        print("    marker_angles_deg={")
+        for mid in seen:
+            print(f"        {mid}: {local[mid]:.3f},")
+        print("    },")
+        print(f"    radius_m={mean_radius_m:.6f},")
+        print(f"    z_offset_m={z_offset_m},")
+        print(")")
+        print("# then run --calibrate: fit RMS should be sub-mm, and alpha is the rig's rotation.")
+        return local
+
     def transform_to_manip_mm(
         self,
         sample: Optional[RigidBodySample],
@@ -515,6 +612,15 @@ def main():
     parser.add_argument('--diagnose', action='store_true',
                         help="Run diagnose_marker_layout() once, print the per-marker relative-angle "
                              "comparison, and exit -- use when calibrate's fit_rms_m stays large.")
+    parser.add_argument('--measure_layout', action='store_true',
+                        help="Re-measure the marker layout from live data (e.g. after a remount "
+                             "relabeled the markers) and print a new FLOWBOT_MARKER_POSITIONS_M "
+                             "block, then exit. Doesn't use the existing table.")
+    parser.add_argument('--axis_pair', type=int, nargs=2, default=[1, 2], metavar=('A', 'B'),
+                        help="--measure_layout: marker pair whose bisector defines the axis (default 1 2)")
+    parser.add_argument('--axis_angle', type=float, default=180.0,
+                        help="--measure_layout: local angle of that bisector, deg from +X_local toward "
+                             "+Y_local (default 180 = the pair sits on -X_local)")
     parser.add_argument('--server_ip', default="150.65.146.84")
     parser.add_argument('--local_ip', default="150.65.146.84")
     parser.add_argument('--rigid_body_id', type=int, default=1)
@@ -530,7 +636,18 @@ def main():
     # --calibrate/--diagnose run their own explicit calibration below, so skip
     # start()'s automatic one here to avoid doing it twice; the default live
     # loop (neither flag) benefits from the automatic one as normal.
-    motive.start(auto_calibrate=not (args.calibrate or args.diagnose))
+    motive.start(auto_calibrate=not (args.calibrate or args.diagnose or args.measure_layout))
+
+    if args.measure_layout:
+        try:
+            print("\nWaiting for markers to start streaming...")
+            time.sleep(2.0)
+            motive.measure_marker_layout(axis_pair=tuple(args.axis_pair), axis_angle_deg=args.axis_angle)
+        except Exception as e:
+            print(f"\nLayout measurement failed: {e}")
+        finally:
+            motive.stop()
+        return
 
     if args.calibrate:
         try:

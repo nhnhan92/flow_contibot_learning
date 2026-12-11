@@ -350,7 +350,7 @@ def main():
     parser.add_argument('--opti_ip',    default='150.65.146.84')
     parser.add_argument('--local_ip',   default='150.65.146.84')
     parser.add_argument('--opti_id',    type=int, default=1)
-    parser.add_argument('--opti_alpha', type=float, default=-178.30969800115128,
+    parser.add_argument('--opti_alpha', type=float, default=-1.7130938553348356,
                         help='Fallback OptiTrack-to-manipulator rotation angle in degrees, used only '
                              'if MotiveNatNetReader.start()\'s automatic marker-based calibration fails '
                              '(e.g. rig/markers not in view yet) -- normally irrelevant since alpha is '
@@ -420,9 +420,9 @@ def main():
                 ser.write(cmd.encode("ascii"))
                 print("[PYTHON] Sent:", text)
                 if text.lower() == "p":
-                    valve1_pwm = random.randint(5, 25)
-                    valve2_pwm = random.randint(5, 25)
-                    valve3_pwm = random.randint(5, 25)
+                    valve1_pwm = random.randint(7, 28)
+                    valve2_pwm = random.randint(7, 28)
+                    valve3_pwm = random.randint(7, 28)
                     cmd = f"{valve1_pwm} {valve2_pwm} {valve3_pwm}\n"
                     ser.write(cmd.encode("ascii"))
                     print("[PYTHON] Sent:", cmd.strip())
@@ -475,7 +475,6 @@ def main():
                             use_multicast=False,
                             rigid_body_id=args.opti_id,
                             alpha=np.deg2rad(args.opti_alpha),  # fallback only -- start() auto-calibrates below
-                            local_marker_positions_m=FLOWBOT_MARKER_POSITIONS_M,
                         )
                         opti.start()  # auto-calibrates alpha from the 6 markers, no manual paste needed
                         time.sleep(1.0)
@@ -487,9 +486,9 @@ def main():
                             print("[optitrack] WARNING: no sample — origin stays [0,0,0].")
 
                     # pwm_levels = list(range(3, 26))
-                    pwm_levels = list(range(4, 22, 2))
+                    pwm_levels = list(range(0, 26, 2))
                     if args.sweep_down:
-                        pwm_levels += list(range(24, 0, -1))
+                        pwm_levels += list(range(26, 0, -1))
 
                     calib_path = f"data/{mode}/{file_name}_elongation.csv"
                     fc = open(calib_path, "w", newline="")
@@ -537,9 +536,7 @@ def main():
                     print("[elongation] PWM=0 (rest)")
                     n = _log_elong_rows(0, args.equil_s)
                     print(f"  → {n} rows")
-                    ser.write(f"{13} {13} {13}\n".encode("ascii"))
-                    input("Press Enter to go next...")
-                    ser.write(f"{3} {3} {3}\n".encode("ascii"))
+                    # ser.write(f"{3} {3} {3}\n".encode("ascii"))
                     input("Press Enter to start the elongation sweep (or Ctrl+C to cancel)...")
                     for pwm_val in pwm_levels:
                         print(f"[elongation] PWM={pwm_val}")

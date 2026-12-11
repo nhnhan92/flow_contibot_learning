@@ -36,7 +36,7 @@ from __future__ import annotations
 
 import pickle
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import List, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
@@ -236,8 +236,31 @@ def _load_csv(path: Path, verbose: bool,
 # ──────────────────────────────────────────────────────────────────────────────
 # Convenience builder
 # ──────────────────────────────────────────────────────────────────────────────
+def find_csvs(data_dir, verbose: bool = False) -> List[Path]:
+    """
+    All CSVs under one folder or a list of folders (searched recursively).
+    Folders are taken in the given order, files sorted within each folder, so a
+    single folder gives exactly the same file order (and val split) as before.
+    """
+    dirs = [data_dir] if isinstance(data_dir, (str, Path)) else list(data_dir)
+    csvs: List[Path] = []
+    seen = set()
+    for d in dirs:
+        d = Path(d)
+        if not d.exists():
+            raise FileNotFoundError(f"Data folder not found: {d}")
+        found = [p for p in sorted(d.rglob("*.csv")) if p.resolve() not in seen]
+        seen.update(p.resolve() for p in found)
+        if verbose and len(dirs) > 1:
+            print(f"[dataset]   {d}: {len(found)} CSV files")
+        csvs.extend(found)
+    if not csvs:
+        raise FileNotFoundError(f"No CSV files found under {', '.join(str(d) for d in dirs)}")
+    return csvs
+
+
 def build_datasets(
-    data_dir:      str | Path,
+    data_dir:      str | Path | Sequence[str | Path],
     val_fraction:  float = 0.2,
     aug_alpha_min: float = 0.8,
     seed:          int   = 42,
@@ -246,7 +269,9 @@ def build_datasets(
     features:      str   = "flow,K,diff",
 ) -> Tuple[FlowTipDataset, FlowTipDataset, StandardScaler, StandardScaler]:
     """
-    Load all CSVs under data_dir, split train / val, fit scalers on training data.
+    Load all CSVs under data_dir (one folder or a list of folders), split train / val,
+    fit scalers on training data. The split is per file, so every folder contributes
+    to both train and val.
 
     Parameters
     ----------
@@ -260,18 +285,15 @@ def build_datasets(
     -------
     (train_ds, val_ds, x_scaler, y_scaler)
     """
-    data_dir        = Path(data_dir)
     feature_indices = parse_feature_groups(features)
     input_size      = len(feature_indices)
 
-    csvs = sorted(data_dir.rglob("*.csv"))
-    if not csvs:
-        raise FileNotFoundError(f"No CSV files found under {data_dir}")
+    csvs = find_csvs(data_dir, verbose=verbose)
 
     if verbose:
         state_label = ", ".join(sorted(states)) if states is not None else "all"
         feat_names  = [FEATURE_NAMES[i] for i in feature_indices]
-        print(f"[dataset] Found {len(csvs)} CSV files in {data_dir}  (states={state_label})")
+        print(f"[dataset] Found {len(csvs)} CSV files  (states={state_label})")
         print(f"[dataset] Features ({input_size}): {feat_names}")
 
     per_file: List[List[dict]] = []

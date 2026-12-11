@@ -157,13 +157,13 @@ def main():
     )
     parser.add_argument("--port", default=_default_port(),
                         help="Arduino serial port")
-    parser.add_argument("--n_waypoints", type=int, default=100,
+    parser.add_argument("--n_waypoints", type=int, default=200,
                         help="Number of random waypoints (default 60)")
     parser.add_argument("--equil_s", type=float, default=0.1,
                         help="Equilibrium logging duration after each step (default 0.2 s)")
     parser.add_argument("--settling_s", type=float, default=1.2,
                         help="Delay after each step before logging (default 2.0 s)")
-    parser.add_argument("--output", default=None,
+    parser.add_argument("--output", "-o", default=None,
                         help="Output CSV path (default data/flow_tip_free/free_<timestamp>.csv)")
     parser.add_argument("--opti_ip", default="150.65.146.84",
                         help="OptiTrack server IP")
@@ -171,11 +171,11 @@ def main():
                         help="Local IP for NatNet multicast")
     parser.add_argument("--opti_id", type=int, default=1,
                         help="Rigid body ID in Motive (default 1)")
-    parser.add_argument("--opti_alpha", type=float, default=-30.0,
+    parser.add_argument("--opti_alpha", type=float, default=-1.7130938553348356,
                         help="OptiTrack Z-rotation offset in degrees (default -30)")
     parser.add_argument("--no_optitrack", action="store_true",
                         help="Skip OptiTrack; log nan for tip position")
-    parser.add_argument("--seed", type=int, default=None,
+    parser.add_argument("--seed", "-s", type=int, default=None,
                         help="RNG seed for reproducibility")
     parser.add_argument("--pwm_min", type=int, default=0,
                         help="Minimum PWM value sent to each actuator (default 0)")
@@ -185,8 +185,9 @@ def main():
                         help="Max task-space speed in mm/s (default 50)")
     parser.add_argument("--frequency", type=float, default=10.0,
                         help="Control loop frequency in Hz (default 20)")
-    parser.add_argument("--pressure_model", choices=["learned", "linear"], default="linear",
-                        help="IK pressure model: 'learned' (pkl) or 'linear' (default linear)")
+    parser.add_argument("--pressure_model", choices=["learned", "linear", "direct"], default="direct",
+                        help="IK pressure model: 'learned' (pkl), 'linear' (default) or "
+                             "'direct' (fitted flowbot/pwm2length.json)")
     parser.add_argument("--camera", action="store_true",
                         help="Record USB camera video alongside the CSV")
     parser.add_argument("--camera_id", type=int, default=1,
@@ -198,16 +199,18 @@ def main():
     parser.add_argument("--min_xy_dist", type=float, default=10.0,
                         help="Min XY radial distance from workspace centre (mm). "
                              "Biases sampling toward large bending angles. Default 0 (no constraint)")
+    parser.add_argument("--suction", '-su', action="store_true",
+                    help="Turn on suction during data collection (default off).")
 
     args = parser.parse_args()
 
     rng = np.random.default_rng(args.seed)
-
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     # ── Output CSV path ───────────────────────────────────────────────────────
     if args.output is None:
         folder = "data/flow_tip_free_200g"
         os.makedirs(folder, exist_ok=True)
-        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        
         if args.load is None:
             args.output = f"{folder}/free_seed{args.seed}_{ts}.csv"
         else:
@@ -216,6 +219,10 @@ def main():
         parent = os.path.dirname(args.output)
         if parent:
             os.makedirs(parent, exist_ok=True)
+        if args.load is None:
+            args.output = f"{args.output}/free_seed{args.seed}_{ts}.csv"
+        else:
+            args.output = f"{args.output}/free_load{args.load}_seed{args.seed}_{ts}.csv"    
 
     # ── Init flowbot (IK model + workspace) ───────────────────────────────────
     print(f"[flowbot] Initializing on {args.port} (pressure_model={args.pressure_model}) ...")
@@ -297,7 +304,8 @@ def main():
 
     
     try:
-        fb.step(np.array([0.0, 0.0, 10.0])) 
+        fb.step(np.array([0.0, 0.0, 5.0])) 
+        fb.suction()
         input("   Press Enter when ready to begin... ")
         print(" Warmup step done. Starting main loop...")
         for wp_idx in range(args.n_waypoints):
@@ -317,7 +325,7 @@ def main():
                   f"target={np.round(target, 1)} mm ──")
 
             # ── MOVE: drive toward target (no logging) ────────────────────────
-            max_iters = 20
+            max_iters = 30
             step_count = 0
             for _ in range(max_iters):
                 dist = float(np.linalg.norm(target - fb.pc))
@@ -351,8 +359,8 @@ def main():
                 print(f"\n[collect] Reached waypoint {wp_idx}/{args.n_waypoints} "
                       f"— pausing briefly to reset robot.")
                 try:
-                    fb.reset()
-                    time.sleep(20.0)
+                    fb.serial_sending(np.array([0, 0, 0]))
+                    time.sleep(40.0)
                 except Exception:
                     pass
 
@@ -362,6 +370,10 @@ def main():
         if camera_rec is not None:
             camera_rec.stop()
         print("[collect] Resetting robot (PWM → 0 0 0)...")
+        fb.serial_sending(np.array([0, 0, 0]))
+        if args.suction:
+            input("   Press Enter when robot is reset and safe to close...")
+            time.sleep(3.0)
         try:
             fb.reset()
             time.sleep(0.5)

@@ -51,7 +51,10 @@ class TaskLogger:
         "opti_mm_x", "opti_mm_y", "opti_mm_z", # optitrack in manipulator frame (mm)
     ]
 
-    def __init__(self, path: str):
+    def __init__(self, path: str, rest_pc=None):
+        # pred_* is relative to the rest pose (model training frame); the PID compares it
+        # with (target - rest), so the logged pid_err must do the same.
+        self._rest = np.zeros(3) if rest_pc is None else np.asarray(rest_pc, dtype=float).reshape(3,)
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         self._f  = open(path, "w", newline="", encoding="utf-8")
         self._w  = csv.writer(self._f)
@@ -67,7 +70,8 @@ class TaskLogger:
 
         if pred_pos is not None:
             px, py, pz = float(pred_pos[0]), float(pred_pos[1]), float(pred_pos[2])
-            ex, ey, ez = float(tgt[0]-px),  float(tgt[1]-py),  float(tgt[2]-pz)
+            rel = tgt - self._rest
+            ex, ey, ez = float(rel[0]-px),  float(rel[1]-py),  float(rel[2]-pz)
         else:
             px = py = pz = ex = ey = ez = float("nan")
 
@@ -112,6 +116,7 @@ def load_task_module(task: str):
 # Motion helpers
 # ──────────────────────────────────────────────────────────────
 ARRIVAL_THRESHOLD_MM = 1.0
+STALL_STEPS = 10   # MOVE steps without progress before a waypoint is declared unreachable
 
 def move_to_waypoint(fb, target_pc, hold_s, logger, opti, pid_ctrl,
                      plot_handles=None, opti_trail_buf=None,
@@ -132,6 +137,7 @@ def move_to_waypoint(fb, target_pc, hold_s, logger, opti, pid_ctrl,
         return stop_event is not None and stop_event.is_set()
     # ── Phase 1: open-loop transit ────────────────────────────────
     # target_pc = fb.pc  # uncomment when testing the task
+    stall = 0
     for _ in range(5000):
         if _stopped():
             return
@@ -143,6 +149,7 @@ def move_to_waypoint(fb, target_pc, hold_s, logger, opti, pid_ctrl,
         d         = target_pc - fb.pc
         direction = d / (np.linalg.norm(d) + 1e-12)
         
+        pc_before = fb.pc.copy()
         pwm       = fb.step(direction)
 
         opti_sample = opti.get_latest() if opti is not None else None
@@ -153,6 +160,17 @@ def move_to_waypoint(fb, target_pc, hold_s, logger, opti, pid_ctrl,
         if plot_handles is not None:
             _update_plot(fb, opti, opti_sample, opti_trail_buf,
                          opti_origin_m, optitrack_init_ref, recorder, opti_signs)
+
+        # Target outside the reachable workspace (e.g. a bellow at the PWM limit):
+        # step() keeps fb.pc on the workspace boundary -> stop instead of looping.
+        if np.linalg.norm(fb.pc - pc_before) < 1e-3:
+            stall += 1
+            if stall >= STALL_STEPS:
+                print(f"  [move] target {np.round(target_pc, 1)} is outside the workspace -- "
+                      f"stopped {dist:.1f} mm short at {np.round(fb.pc, 1)} (PWM {pwm}); holding")
+                break
+        else:
+            stall = 0
 
     # ── Phase 2: PID-corrected hold ───────────────────────────────
     pid_ctrl.reset()
@@ -235,13 +253,13 @@ def main():
     ap.add_argument("--baud",          type=int, default=115200)
     ap.add_argument("--pwm-min",       type=int, default=0)
     ap.add_argument("--pwm-max",       type=int, default=26)
-    ap.add_argument("--pressure-model", choices=["learned", "linear"], default="linear")
+    ap.add_argument("--pressure-model", choices=["learned", "linear", "direct"], default="direct")
     ap.add_argument("--max-pos-speed", type=float, default=30.0,
                     help="Max task-space speed in mm/s (default 30).")
     ap.add_argument("--seed",          type=int, default=2,
                     help="Random seed for reproducible tasks (default 8).")
     # ── OptiTrack ─────────────────────────────────────────────────
-    ap.add_argument("--optitrack", "-opt", action="store_true", default=True)
+    ap.add_argument("--no_optitrack", "-no_opt", action="store_true")
     # ── Recording ─────────────────────────────────────────────────
     ap.add_argument("--no-plot",       action="store_true")
     ap.add_argument("--record",        action="store_true")
@@ -256,17 +274,26 @@ def main():
     ap.add_argument("--reverse",       action="store_true", default=False)
     # ── Proprioception PID ────────────────────────────────────────
     ap.add_argument("--ckpt_dir", type=str,
-                    default="flowbot/proprioception_model/checkpoints/free_human/freeload",
+                    default="flowbot/proprioception_model/checkpoints/free_human/loadmixed",
                     help="Checkpoint directory for the proprioception model.")
     ap.add_argument("--pid-kp",    type=float, default=1.0,
                     help="Proportional gain (mm → mm).  Start here; tune before adding Ki.")
-    ap.add_argument("--pid-ki",    type=float, default=0.01,
+    ap.add_argument("--pid-ki",    type=float, default=0.1,
                     help="Integral gain.  Eliminate residual offset.  Keep small.")
     ap.add_argument("--pid-kd",    type=float, default=0.0,
                     help="Derivative gain.  Usually 0; flow noise amplifies this term.")
+    ap.add_argument("--pred-ema",   type=float, default=0.3,
+                    help="Low-pass on the model prediction (0..1, smaller = smoother; 1 = off).")
+    ap.add_argument("--deadband",   type=float, default=1.0,
+                    help="No correction while |error| < this (mm). Stops dithering at the target; 0 = off.")
+    ap.add_argument("--max-dpwm",   type=int,   default=1,
+                    help="Max PWM change per bellow per control step (0 = no limit).")
     ap.add_argument("--pid-iclamp", type=float, default=5.0,
                     help="Anti-windup clamp on the integral term (mm, default 5).")
     # ── Frame alignment ───────────────────────────────────────────
+    ap.add_argument("--opti_alpha", type=float, default=-1.7130938553348356,
+                    help="OptiTrack frame rotation about Z (deg). Must match the value used when "
+                         "collecting the proprioception data (collect_free_human --opti_alpha).")
     ap.add_argument("--opti_signs", type=float, nargs=3, default=[1.0, 1.0, 1.0],
                     metavar=("SX", "SY", "SZ"),
                     help="Sign per axis for optitrack display (default: 1 1 1 — M-frame = IK frame).")
@@ -275,6 +302,8 @@ def main():
                     help="Sign per axis applied to model prediction before PID error "
                          "(default: 1 1 1 — model trained on new calibration with X,Y "
                          "in same orientation as current IK frame).")
+    ap.add_argument("--suction", '-su', action="store_true",
+                        help="Turn on suction during data collection (default off).")
     args = ap.parse_args()
 
     # ── Load task ─────────────────────────────────────────────────
@@ -325,6 +354,9 @@ def main():
         Kd             = args.pid_kd,
         integral_limit = args.pid_iclamp,
         pred_signs     = pred_signs,
+        pred_ema       = args.pred_ema,
+        deadband_mm    = args.deadband,
+        max_dpwm       = args.max_dpwm,
     )
     print(f"[task] Propri-PID    : Kp={args.pid_kp}  Ki={args.pid_ki}  "
           f"Kd={args.pid_kd}  ckpt={args.ckpt_dir}")
@@ -336,12 +368,13 @@ def main():
     optitrack_init_ref = [True]
     opti_trail_buf     = []
 
-    if args.optitrack:
+    if not args.no_optitrack:
         opti = MotiveNatNetReader(
             server_ip="150.65.146.84",
             local_ip="150.65.146.84",
             use_multicast=False,
             rigid_body_id=1,
+            alpha=np.deg2rad(args.opti_alpha),   # same frame as collect_free_human / demo_live
         )
         opti.start()
         time.sleep(1.0)
@@ -363,12 +396,18 @@ def main():
     if "reverse" in _gw_sig.parameters:
         _gw_kwargs["reverse"] = args.reverse
     waypoints = task_mod.get_waypoints(fb, **_gw_kwargs)
+    _out = [i for i, (p, _) in enumerate(waypoints)
+            if not fb.ws.is_inside_workspace(np.asarray(p, dtype=float).reshape(3,), fb.tri)]
+    if _out:
+        print(f"[task] WARNING: {len(_out)}/{len(waypoints)} waypoints are outside the "
+              f"{args.pressure_model} workspace (PWM {args.pwm_min}-{args.pwm_max}); the robot stops "
+              f"at the boundary there. Waypoint #: {[i + 1 for i in _out]}")
     print(f"[task] '{task_name}'  {len(waypoints)} waypoints  x{args.repeat} repeats")
     print(f"[task] Pressure model : {args.pressure_model}")
     print(f"[task] Output CSV     : {out_path}")
 
     # ── Logger ────────────────────────────────────────────────────
-    logger = TaskLogger(out_path)
+    logger = TaskLogger(out_path, rest_pc=fb.pc_init)
 
     # ── Video recorder (optional) ─────────────────────────────────
     recorder = None
@@ -432,7 +471,9 @@ def main():
     waypoint_count = 0
 
     try:
-        fb.step(np.array([0.0, 0.0, 15.0])) 
+        fb.step(np.array([0.0, 0.0, 8.0])) 
+        if args.suction:
+            fb.suction()
         input("   Press Enter when ready to begin... ")
         for rep in range(args.repeat):
             if stop_event.is_set():
@@ -456,27 +497,6 @@ def main():
                         #                  log_data=False, **_move_kwargs)
                         # fb.serial_sending([13, 13, 13])  # relax
                         time.sleep(home_rest_s)
-                        pid_ctrl = ProprioceptionPIDController(
-                                    ckpt_dir       = "flowbot/proprioception_model/checkpoints/free_human/load200/",
-                                    reader         = serial_reader,
-                                    Kp             = 1.75,
-                                    Ki             = args.pid_ki,
-                                    Kd             = args.pid_kd,
-                                    integral_limit = args.pid_iclamp,
-                                    pred_signs     = pred_signs,
-                                )
-                        _move_kwargs = dict(
-                                    pid_ctrl=pid_ctrl,
-                                    plot_handles=plot_handles,
-                                    opti_trail_buf=opti_trail_buf,
-                                    opti_origin_m=opti_origin_m,
-                                    optitrack_init_ref=optitrack_init_ref,
-                                    stop_event=stop_event,
-                                    recorder=recorder,
-                                    robot_trail_buf=robot_trail_buf,
-                                    robot_trail_handles=robot_trail_handles,
-                                    opti_signs=tuple(args.opti_signs),
-                                )
 
         if not stop_event.is_set():
             print("\nTask complete. Returning to home.")
@@ -485,7 +505,15 @@ def main():
 
     except KeyboardInterrupt:
         print("\nInterrupted by user.")
+        if args.suction:
+            input("Press Enter to exit...")
+            time.sleep(2.0)
+            fb.release()
     finally:
+        if args.suction:
+            input("Press Enter to exit...")
+            time.sleep(2.0)
+            fb.release()
         logger.close()
         if recorder is not None:
             recorder.close()
@@ -494,6 +522,7 @@ def main():
             fb.fig.savefig(plot_path, dpi=150, bbox_inches="tight")
             print(f"Plot saved to: {plot_path}")
         serial_reader.stop()
+        
         fb.stop()
         if opti is not None:
             opti.stop()

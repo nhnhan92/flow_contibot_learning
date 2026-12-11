@@ -43,6 +43,7 @@ unsigned long lastRampMs   = 0;
 const float PWM_STEP = 1; 
 const float PWM_STEP_FAST = 2; 
 
+const unsigned MAX_PWM = 28;
 // ADC averaging: take N samples and return the mean raw count
 const int ADC_AVG_N = 10;
 int readADCAvg(int pin) {
@@ -79,7 +80,7 @@ int pwm1_cur = 0, pwm2_cur = 0, pwm3_cur = 0;
 int pwm1_target = 0, pwm2_target = 0, pwm3_target = 0;
 int pwm_init_extra = 0;
 int base1 = 149;
-int base2 = 149;
+int base2 = 151;
 int base3 = 149;
 int pww_init1 = base1 + pwm_init_extra;
 int pww_init2 = base2 + pwm_init_extra;
@@ -111,13 +112,13 @@ float rampPwm(int current, int target, int init) {
       return init_min;  // jump past the pre-open deadband in one step
     }
     if (target - current > 1) {
-      return current + PWM_STEP_FAST;  // still far -- fast step
+      return current + PWM_STEP;  // still far -- fast step
     }
     return target;  // within one step -- close the gap directly
   }
   if (current > target) {
     if (current - target > 1) {
-      return current - PWM_STEP_FAST;  // still far -- fast step
+      return current - PWM_STEP;  // still far -- fast step
     }
     return target;  // within one step -- close the gap directly
   }
@@ -158,9 +159,9 @@ void parsePwmCommand(const String &line) {
   if (sscanf(line.c_str(), "%d %d %d", &a, &b, &c) == 3) {
     // Clamp incoming command to the flowbot's valid PWM range (0-26,
     // see hardware/flowbot.py's pwm_max) before applying the init offset below.
-    if (a > 26) a = 26;
-    if (b > 26) b = 26;
-    if (c > 26) c = 26;
+    if (a > MAX_PWM) a = MAX_PWM;
+    if (b > MAX_PWM) b = MAX_PWM;
+    if (c > MAX_PWM) c = MAX_PWM;
 
     if (a + pww_init1 < 0)   a = 0;
     if (a + pww_init1> 255) a = 255;

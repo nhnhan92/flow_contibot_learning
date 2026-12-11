@@ -17,6 +17,14 @@ Usage
         --data_dir data/flow_tip --features flow,K,diff --hidden 256 --epochs 1000
     python flowbot/proprioception_model/train.py \\
         --data_dir data/flow_tip --features pwm,diff
+    # several folders, pooled (train/val split is per CSV file, so each folder is in both)
+    python flowbot/proprioception_model/train.py \\
+        --data_dir data/flow_tip_free data/flow_tip_free_100g data/flow_tip_free_200g
+    # continue training from an existing model (its weights, scalers, features, architecture)
+    python flowbot/proprioception_model/train.py \\
+        --data_dir data/flow_tip_free data/flow_tip_free_100g \\
+        --init_from flowbot/proprioception_model/checkpoints/free_human/loadmixed \\
+        -o flowbot/proprioception_model/checkpoints/free_human/loadmixed_ft --lr 3e-4
 """
 from __future__ import annotations
 
@@ -36,7 +44,7 @@ import torch.nn as nn
 import yaml
 from torch.utils.data import DataLoader
 
-from flowbot.proprioception_model.dataset import build_datasets, parse_feature_groups, FEATURE_NAMES
+from flowbot.proprioception_model.dataset import build_datasets, parse_feature_groups, FEATURE_NAMES, StandardScaler
 from flowbot.proprioception_model.model import PropMLP, PlainMLP
 
 
@@ -87,11 +95,22 @@ def evaluate(
 def main(args: argparse.Namespace):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"[train] Device: {device}")
-    if args.load is not None:
-        out_dir = Path(args.out_dir + f"/{args.state}"+f"/load{args.load}")
+    if args.out_dir is None:
+        out_dir = Path("flowbot/proprioception_model/checkpoints/test/")
     else:
-        out_dir = Path(args.out_dir + f"/{args.state}"+f"/freeload")
+        out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+
+    # ── Continue from an existing model: it fixes features, architecture, scalers ─
+    init_dir = Path(args.init_from) if args.init_from else None
+    if init_dir is not None:
+        with open(init_dir / "train_config.yaml") as f:
+            init_cfg = yaml.safe_load(f)
+        for k in ("features", "arch", "hidden", "num_blocks"):
+            if k in init_cfg and init_cfg[k] != getattr(args, k):
+                print(f"[train] --init_from: {k} = {init_cfg[k]!r} (from the checkpoint, "
+                      f"overrides {getattr(args, k)!r})")
+                setattr(args, k, init_cfg[k])
 
     # ── Data ──────────────────────────────────────────────────────────────────
     states          = None if args.state == "all" else {args.state}
@@ -109,6 +128,13 @@ def main(args: argparse.Namespace):
         states=states,
         features=args.features,
     )
+    if init_dir is not None:
+        # The network was trained on the checkpoint's normalization -- keep it.
+        x_scaler = StandardScaler.load(init_dir / "scaler_x.pkl")
+        y_scaler = StandardScaler.load(init_dir / "scaler_y.pkl")
+        for ds in (train_ds, val_ds):
+            ds._x_scaler, ds._y_scaler = x_scaler, y_scaler
+        print(f"[train] Using the scalers of {init_dir}")
     x_scaler.save(out_dir / "scaler_x.pkl")
     y_scaler.save(out_dir / "scaler_y.pkl")
     print(f"[train] Scalers saved → {out_dir}/scaler_x.pkl  scaler_y.pkl")
@@ -139,6 +165,11 @@ def main(args: argparse.Namespace):
               f"  params: {model.n_params():,}")
 
     # criterion = nn.HuberLoss(delta=1.0)  
+    if init_dir is not None:
+        w = init_dir / args.init_model
+        model.load_state_dict(torch.load(w, map_location=device))
+        print(f"[train] Initialised from {w}")
+
     criterion = nn.MSELoss()
     optimiser = torch.optim.Adam(model.parameters(), lr=args.lr, weight_decay=1e-5)
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
@@ -162,6 +193,10 @@ def main(args: argparse.Namespace):
 
     # ── Training loop ─────────────────────────────────────────────────────────
     best_val   = float("inf")
+    if init_dir is not None:
+        best_val = evaluate(model, val_loader, criterion, device)
+        torch.save(model.state_dict(), out_dir / "best_model.pt")
+        print(f"[train] Starting val loss (loaded model on this data): {best_val:.5f}")
     es_counter = 0
     history    = {"train_loss": [], "val_loss": [], "lr": []}
     t0         = time.time()
@@ -237,9 +272,16 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Train PropMLP proprioception model")
 
     # Data
-    parser.add_argument("--data_dir",      required=True,
-                        help="Folder containing collect_flow_tip CSVs")
-    parser.add_argument("--out_dir",       default="flowbot/proprioception_model/checkpoints")
+    parser.add_argument("--data_dir", '-d',     required=True, nargs="+",
+                        help="One or more folders of collect_flow_tip / collect_free_human CSVs "
+                             "(searched recursively), e.g. -d data/flow_tip_free data/flow_tip_free_100g")
+    parser.add_argument("--out_dir",    "-o",   default="flowbot/proprioception_model/checkpoints")
+    parser.add_argument("--init_from", type=str, default=None,
+                        help="Checkpoint folder to continue training from (best_model.pt, scalers, "
+                             "train_config.yaml). Its features/arch/hidden/num_blocks and scalers are "
+                             "reused; optimizer and LR start fresh at --lr.")
+    parser.add_argument("--init_model", choices=["best_model.pt", "last_model.pt"], default="best_model.pt",
+                        help="Which weights of --init_from to start from (default best_model.pt)")
     parser.add_argument("--load", type=str, default=None,
                         help="Load at the End effector, None for no load")
     parser.add_argument("--val_fraction",  type=float, default=0.2)
@@ -249,7 +291,7 @@ if __name__ == "__main__":
                         help="Which state rows to train on (default: all)")
 
     # Augmentation
-    parser.add_argument("--aug_alpha_min", type=float, default=0.6,
+    parser.add_argument("--aug_alpha_min", type=float, default=0.9,
                         help="Lower bound for flow-scale augmentation α (Option C)")
 
     # Features
@@ -272,8 +314,7 @@ if __name__ == "__main__":
     parser.add_argument("--lr",            type=float, default=1e-3)
     parser.add_argument("--patience",      type=int,   default=100,
                         help="Early-stopping patience (epochs without val improvement)")
-    parser.add_argument("--no_plo" \
-    "t",       action="store_true",
+    parser.add_argument("--no_plot",       action="store_true",
                         help="Disable live loss plot (useful for headless/remote runs)")
 
     main(parser.parse_args())

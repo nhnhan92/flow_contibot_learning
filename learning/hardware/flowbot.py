@@ -13,6 +13,7 @@ from scipy.spatial import ConvexHull
 
 import os
 import sys
+from pathlib import Path
 FILE_DIR = os.path.dirname(os.path.abspath(os.path.abspath(__file__)))
 PARENT_DIR = os.path.dirname(FILE_DIR)
 sys.path.insert(0, PARENT_DIR)
@@ -37,12 +38,74 @@ def clamp_pwm(pwm: np.ndarray) -> np.ndarray:
     pwm = np.asarray(pwm, dtype=int).reshape(3,)
     return pwm.astype(np.int32)
 
+
+DIRECT_CURVE_PATH = Path(__file__).parent.parent.parent / "flowbot" / "pwm2length.json"
+
+
+def build_kinematic_model(pressure_model: str = "linear", curve_path=None):
+    """
+    Flowbot kinematic model (PWM -> pressure -> bellow lengths -> tip position
+    fk['pc'], mm). Shared by the flowbot class below and offline tools that need
+    the model without opening the serial port (e.g. proprioception_model/
+    demo_live.py's forward-model mode).
+
+    pressure_model: "linear" (a=0.004227, b=0.012059), "learned"
+    (pwm2flow + flow2press + press2flow .pkl models in flowbot/), or "direct"
+    (PWM <-> extension curve fitted by data_processing.py --save_direct,
+    default flowbot/pwm2length.json; curve_path overrides it).
+    """
+    from flowbot.kinematic_modeling import Flow_driven_bellow
+    from flowbot.kinematic_modeling_linear import Flow_driven_bellow_linear
+
+    if pressure_model == "direct":
+        from flowbot.kinematic_modeling_direct import Flow_driven_bellow_direct
+        curve_path = Path(curve_path) if curve_path is not None else DIRECT_CURVE_PATH
+        if not curve_path.exists():
+            raise FileNotFoundError(
+                f"Direct PWM->length curve not found: {curve_path}\n"
+                f"Fit it first: python data_processing.py <elongation.csv> --save_direct")
+        model = Flow_driven_bellow_direct(D_in=5, D_out=16.5, l0=82, d=28.17, lb=0.0, lu=13.5,
+                                          curve_path=str(curve_path))
+        print(f"[flowbot] Using DIRECT PWM->length model ({curve_path.name}, "
+              f"pwm_max={model.pwm_max}, from {model.curve_source})")
+        return model
+
+    # _k_model = lambda deltal: 0.18417922367667078 + 0.1511268093994831 * (1.0 - np.exp(-0.18801952663756039 * deltal))
+    _k_model = lambda deltal: 0.18417922367667078 + 0.1511268093994831 * (1.0 - np.exp(-0.18801952663756039 * deltal))
+    _common = dict(D_in=5, D_out=16.5, l0=82, d=28.17, lb=0.0, lu=13.5,
+                   k_model=_k_model, a_delta=0, b_delta=0)
+
+    if pressure_model == "linear":
+        print("[flowbot] Using LINEAR pressure model (a=0.004227, b=0.012059)")
+        return Flow_driven_bellow_linear(
+            **_common,
+            a_pwm2press=0.004227,
+            b_pwm2press=0.012059,
+        )
+
+    from flowbot.pwm2flow import Pwm2FlowModel
+    from flowbot.pressure_flow_model import Flow2PressModel, Press2FlowModel
+
+    _pkl_dir = Path(__file__).parent.parent.parent / "flowbot"
+    pwm2flow   = Pwm2FlowModel.load(  _pkl_dir / "pwm2flow.pkl")
+    flow2press = Flow2PressModel.load( _pkl_dir / "flow2press.pkl")
+    press2flow = Press2FlowModel.load( _pkl_dir / "press2flow.pkl")
+    print("[flowbot] Using LEARNED pressure model (pwm2flow + flow2press + press2flow)")
+    return Flow_driven_bellow(
+        **_common,
+        pwm2flow_model   = pwm2flow,
+        flow2press_model = flow2press,
+        press2flow_model = press2flow,
+    )
+
 class flowbot:
     from flowbot.kinematic_modeling import Flow_driven_bellow
     from flowbot.kinematic_modeling_linear import Flow_driven_bellow_linear
     from flowbot.workspace import workspace_using_fwdmodel
     from flowbot.online_optitrack import MotiveNatNetReader
     from flowbot.plot_helper import plot_helper
+    PLOT_MODEL = "linear"   # kinematic model used only to draw the workspace in the plot
+
     def __init__(self,serial_port: str = "/dev/ttyACM0",
                  baud: int = 115200,
                  pwm_min: int = 0,
@@ -51,7 +114,7 @@ class flowbot:
                 frequency: float = 30.0,
                 max_pos_speed: float = 150.0,
                 initial_pwm: Optional[Sequence[float]] = None,
-                pressure_model: str = "linear",   # "learned" or "linear"
+                pressure_model: str = "linear",   # "learned", "linear" or "direct"
                 draw_hull: bool = False,
                 ):
         # # --- Serial ---
@@ -94,13 +157,21 @@ class flowbot:
         self.max_pos_speed = float(max_pos_speed)
         self._running = False
         self._lock = threading.Lock()
-        self.pressure_model = pressure_model   # "learned" or "linear"
-        # Init robot
+        self.pressure_model = pressure_model   # "learned", "linear" or "direct"
+        # Init robot: control kinematics (IK/FK, workspace limits) use pressure_model;
+        # the workspace drawn in the plot always comes from PLOT_MODEL (linear).
         self.flowbot = self.flowbot_init()
-        
-        # Load workspace
+
+        # Load workspace (used for the workspace constraint in step())
         self.ws, self.tri, self.bbox = self.load_workspace(self.flowbot)
-        
+        if enable_plot:
+            if self.pressure_model == self.PLOT_MODEL:
+                self.flowbot_4_plot = self.flowbot
+                self.ws_plot, self.tri_plot, self.bbox_plot = self.ws, self.tri, self.bbox
+            else:
+                self.flowbot_4_plot = self.flowbot_init(model=self.PLOT_MODEL)   # plotting only
+                self.ws_plot, self.tri_plot, self.bbox_plot = self.load_workspace(self.flowbot_4_plot)
+
         if initial_pwm is None:
             # Start pc at workspace "origin": pwm = [1,1,1] if pwm_min=0, which is just above the minimum to avoid numerical issues in the model
             pwm = np.array([self.pwm_min, self.pwm_min , self.pwm_min], dtype=int)  # [1,1,1] if pwm_min=0
@@ -122,7 +193,7 @@ class flowbot:
         if enable_plot:
             plt.ion()
             self.pl = self.plot_helper()
-            self.fig, self.axes, self.pc_handles, self.opti_handles, self.trail_handles = self.pl.setup_plot(self.ws.P, draw_hull=draw_hull)
+            self.fig, self.axes, self.pc_handles, self.opti_handles, self.trail_handles = self.pl.setup_plot(self.ws_plot.P, draw_hull=draw_hull)
 
             self.fig.canvas.draw_idle()
             self.fig.canvas.flush_events()
@@ -134,36 +205,10 @@ class flowbot:
             self.opti_handle = None
             self.opti_trail = None
 
-    def flowbot_init(self):
-        
-        _k_model = lambda deltal: 0.18417922367667078 + 0.1511268093994831 * (1.0 - np.exp(-0.18801952663756039 * deltal))
-        _common = dict(D_in=5, D_out=16.5, l0=82, d=28.17, lb=0.0, lu=13.5,
-                       k_model=_k_model, a_delta=0, b_delta=0)
-
-        if self.pressure_model == "linear":
-            print("[flowbot] Using LINEAR pressure model (a=0.004227, b=0.012059)")
-            robot = self.Flow_driven_bellow_linear(
-                **_common,
-                a_pwm2press=0.004227,
-                b_pwm2press=0.012059,
-            )
-        else:
-            from pathlib import Path
-            from flowbot.pwm2flow import Pwm2FlowModel
-            from flowbot.pressure_flow_model import Flow2PressModel, Press2FlowModel
-
-            _pkl_dir = Path(__file__).parent.parent.parent / "flowbot"
-            pwm2flow   = Pwm2FlowModel.load(  _pkl_dir / "pwm2flow.pkl")
-            flow2press = Flow2PressModel.load( _pkl_dir / "flow2press.pkl")
-            press2flow = Press2FlowModel.load( _pkl_dir / "press2flow.pkl")
-            print("[flowbot] Using LEARNED pressure model (pwm2flow + flow2press + press2flow)")
-            robot = self.Flow_driven_bellow(
-                **_common,
-                pwm2flow_model   = pwm2flow,
-                flow2press_model = flow2press,
-                press2flow_model = press2flow,
-            )
-        return robot
+    def flowbot_init(self, model: Optional[str] = None):
+        """Kinematic model; model=None -> self.pressure_model (the control model)."""
+        pressure_model = self.pressure_model if model is None else model
+        return build_kinematic_model(pressure_model=pressure_model)
     
     def _serial_reader_thread(self) -> None:
         """

@@ -32,7 +32,7 @@ import matplotlib.pyplot as plt
 from torch.utils.data import DataLoader
 
 from flowbot.proprioception_model.dataset import (
-    build_datasets, FlowTipDataset, StandardScaler, _load_csv,
+    build_datasets, FlowTipDataset, StandardScaler, _load_csv, find_csvs,
     parse_feature_groups, FEATURE_NAMES,
 )
 from flowbot.proprioception_model.model import PropMLP, PlainMLP
@@ -197,10 +197,11 @@ def main():
     )
     parser.add_argument("--ckpt_dir",   required=True,
                         help="Checkpoint directory (best_model.pt, train_config.yaml, scalers)")
-    parser.add_argument("--data_dir",   default=None,
-                        help="Training data directory — uses the val split (match --seed to train.py)")
-    parser.add_argument("--test_dir",   default=None,
-                        help="Separate test CSV directory — evaluates on ALL rows, no split")
+    parser.add_argument("--data_dir",   default=None, nargs="+",
+                        help="Training data folder(s), same list and order as train.py -- "
+                             "uses the val split (match --seed to train.py)")
+    parser.add_argument("--test_dir",   default=None, nargs="+",
+                        help="Separate test CSV folder(s) -- evaluates on ALL rows, no split")
     parser.add_argument("--model_file", default="best_model.pt",
                         choices=["best_model.pt", "last_model.pt"],
                         help="Which checkpoint to load (default: best_model.pt)")
@@ -239,7 +240,7 @@ def main():
     states = None if args.states == "all" else {args.states}
     if args.test_dir is not None:
         samples = []
-        for p in sorted(Path(args.test_dir).rglob("*.csv")):
+        for p in find_csvs(args.test_dir, verbose=True):
             samples.extend(_load_csv(p, verbose=True, states=states))
         if not samples:
             raise ValueError(f"No valid samples found in {args.test_dir}")

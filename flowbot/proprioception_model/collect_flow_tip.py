@@ -188,8 +188,9 @@ def main():
                         help="Max task-space speed in mm/s (default 50)")
     parser.add_argument("--frequency", type=float, default=10.0,
                         help="Control loop frequency in Hz (default 20)")
-    parser.add_argument("--pressure_model", choices=["learned", "linear"], default="linear",
-                        help="IK pressure model: 'learned' (pkl) or 'linear' (default linear)")
+    parser.add_argument("--pressure_model", choices=["learned", "linear", "direct"], default="linear",
+                        help="IK pressure model: 'learned' (pkl), 'linear' (default) or "
+                             "'direct' (fitted flowbot/pwm2length.json)")
     parser.add_argument("--camera", action="store_true",
                         help="Record USB camera video alongside the CSV")
     parser.add_argument("--camera_id", type=int, default=1,

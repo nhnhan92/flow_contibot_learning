@@ -61,8 +61,10 @@ def main():
     ap.add_argument("--send-hz", type=float, default=SEND_HZ)
     ap.add_argument("--plot-history", type=int, default=50)
     ap.add_argument("--optitrack","-opt", action="store_true",default=False, help="Enable OptiTrack NatNet streaming (Motive/NatNet).")
-    ap.add_argument("--pressure-model", '-p', choices=["learned", "linear"], default="linear",
-                    help="Pressure model: 'learned' (pkl models) or 'linear' (a*pwm+b).")
+    ap.add_argument("--pressure-model", '-p', choices=["learned", "linear", "direct"], default="linear",
+                    help="Pressure model: 'learned' (pkl models), 'linear' (a*pwm+b) or 'direct' (fitted flowbot/pwm2length.json).")
+    ap.add_argument("--opti_alpha", type=float, default=-1.7130938553348356,
+                    help="OptiTrack frame rotation about Z (deg), same as collect_free_human / demo_live.")
     args = ap.parse_args()
 
     os_name = platform.system().lower()
@@ -92,6 +94,7 @@ def main():
             local_ip="150.65.146.84",
             use_multicast=False,
             rigid_body_id=1,
+            alpha=np.deg2rad(args.opti_alpha),
         )
         opti.start()
     PLOT_HZ = 30.0

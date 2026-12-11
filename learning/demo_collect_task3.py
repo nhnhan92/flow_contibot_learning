@@ -381,10 +381,14 @@ def move_2_init_pos(arm, start_pose, goal_pose, dt, duration=5.0,
                    "resampled fresh each time 'C' starts a new recording -- so each collected episode's "
                    'flowbot targets are slightly different points near the CLI values instead of always '
                    'the exact same ones. 0 disables jitter.')
+@click.option('--pressure_model', default='linear',
+              type=click.Choice(['linear', 'learned', 'direct'], case_sensitive=False),
+              help="Flowbot kinematic model for SpaceMouse IK: 'linear', 'learned' (pkl) or "
+                   "'direct' (fitted flowbot/pwm2length.json).")
 def main(output, arm, robot_ip, camera_serial_global, camera_serial_wrist, no_camera_wrist,no_camera_global,
          camera_width, camera_height, camera_fps, arduino_port, flowbot_freqency,
          flowbot_speed_factor, frequency, max_pos_speed, max_rot_speed, deadzone, release_frames,
-         target_pc_a, target_pc_b, target_pc_jitter):
+         target_pc_a, target_pc_b, target_pc_jitter, pressure_model):
 
     print("="*60)
     print("   PICK-PLACE DATA COLLECTION WITH CAMERA")
@@ -472,7 +476,8 @@ def main(output, arm, robot_ip, camera_serial_global, camera_serial_wrist, no_ca
                  enable_plot = True,
                 frequency = flowbot_freqency,
                 max_pos_speed = 30,
-                draw_hull = True)
+                draw_hull = True,
+                pressure_model = pressure_model)
     fb.start()
 
     # Connect SpaceMouse

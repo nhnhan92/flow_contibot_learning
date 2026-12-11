@@ -171,11 +171,22 @@ class ProprioceptionPIDController:
         integral_limit: float = 5.0,
         device:         str   = "cpu",
         pred_signs:     tuple = (1.0, 1.0, 1.0),
+        pred_ema:       float = 0.3,
+        deadband_mm:    float = 1.0,
+        max_dpwm:       int   = 2,
     ):
         self._reader     = reader
         self._pid        = _TaskSpacePID(Kp, Ki, Kd, integral_limit)
         self._device     = device
         self._pred_signs = np.array(pred_signs, dtype=float)
+        # Stabilisers (hold phase):
+        #   pred_ema    : low-pass on the prediction, new = a*raw + (1-a)*old (1 = off)
+        #   deadband_mm : |error| below this -> keep the current PWM, no new command (0 = off)
+        #   max_dpwm    : max PWM change per bellow per control step (0 = no limit)
+        self._pred_ema    = float(pred_ema)
+        self._deadband_mm = float(deadband_mm)
+        self._max_dpwm    = int(max_dpwm)
+        self._pred_f: Optional[np.ndarray] = None
 
         # ── Load checkpoint ──────────────────────────────────────────────
         ckpt = Path(ckpt_dir)
@@ -210,6 +221,8 @@ class ProprioceptionPIDController:
         print(f"[propri_pid] Features    : {feat_names}  ({input_size}-dim)")
         print(f"[propri_pid] Gains       : Kp={Kp}  Ki={Ki}  Kd={Kd}  iclamp={integral_limit}")
         print(f"[propri_pid] pred_signs  : {list(pred_signs)}")
+        print(f"[propri_pid] Stabilisers : pred_ema={pred_ema}  deadband={deadband_mm} mm  "
+              f"max_dpwm={max_dpwm}")
 
     # ── Inference ─────────────────────────────────────────────────────────────
 
@@ -234,8 +247,9 @@ class ProprioceptionPIDController:
     # ── Control ───────────────────────────────────────────────────────────────
 
     def reset(self):
-        """Clear integrator and derivative state. Call before each new hold phase."""
+        """Clear integrator, derivative and prediction-filter state. Call before each new hold phase."""
         self._pid.reset()
+        self._pred_f = None
 
     def correct(self, fb, target_mm: np.ndarray):
         """
@@ -259,12 +273,23 @@ class ProprioceptionPIDController:
         if flow is None:
             return fb.last_pwm.copy(), None
 
-        pred_ik = self._infer(fb.last_pwm, flow) * self._pred_signs
+        pred_raw = self._infer(fb.last_pwm, flow) * self._pred_signs
+        if self._pred_f is None or self._pred_ema >= 1.0:
+            self._pred_f = pred_raw
+        else:
+            self._pred_f = self._pred_ema * pred_raw + (1.0 - self._pred_ema) * self._pred_f
+        pred_ik = self._pred_f.copy()
 
         # target_mm is in IK absolute frame (Z ≈ 95–120 mm).
         # Subtract fb.pc_init to convert to IK relative frame (Z ≈ 0–25 mm).
         target_rel = np.asarray(target_mm, dtype=float) - np.asarray(fb.pc_init, dtype=float)
         error = target_rel - pred_ik
+
+        # Close enough: keep the current PWM instead of dithering around the target.
+        if np.linalg.norm(error) < self._deadband_mm:
+            fb.pc[:] = np.asarray(target_mm, dtype=float)
+            return fb.last_pwm.copy(), pred_ik
+
         u     = self._pid.step(error)
         # print(f"[propri_pid] target={target_mm}  pred={pred_ik}  error={error}  u={u}")
         virtual_target = np.asarray(target_mm, dtype=float) + u
@@ -276,6 +301,11 @@ class ProprioceptionPIDController:
             pwm = np.asarray(ik["pwm"], dtype=int).reshape(3,)
         except Exception:
             pwm = fb.last_pwm.copy()
+
+        # Rate limit: move at most max_dpwm per bellow per step toward the IK result.
+        if self._max_dpwm > 0:
+            last = np.asarray(fb.last_pwm, dtype=int).reshape(3,)
+            pwm  = last + np.clip(pwm - last, -self._max_dpwm, self._max_dpwm)
 
         fb.serial_sending(pwm)
         fb.last_pwm = pwm

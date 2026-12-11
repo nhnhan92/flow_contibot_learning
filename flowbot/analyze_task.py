@@ -312,7 +312,7 @@ def main():
                     help="Save each figure as a PNG alongside the CSV.")
     ap.add_argument("--l0",    type=float, default=82.0)
     ap.add_argument("--lu",    type=float, default=13.5)
-    ap.add_argument("--alpha", type=float, default=-30.0,
+    ap.add_argument("--alpha", type=float, default=-1.7130938553348356,
                     help="OptiTrack rotation angle (degrees, old format only).")
     ap.add_argument("--tol",   type=float, default=0.01,
                     help="cmd_pc stability tolerance for hold detection (mm).")
@@ -321,6 +321,7 @@ def main():
     kwargs = dict(l0=args.l0, lu=args.lu, alpha_deg=args.alpha, tol=args.tol)
 
     if args.output:
+
         folder = Path(args.output)
         if not folder.is_dir():
             print(f"[error] Not a directory: {folder}")

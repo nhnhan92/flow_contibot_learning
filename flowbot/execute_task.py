@@ -98,6 +98,7 @@ def load_task_module(task: str):
 # Motion helpers
 # ──────────────────────────────────────────────────────────────
 ARRIVAL_THRESHOLD_MM = 1.0   # mm — close enough to declare waypoint reached
+STALL_STEPS = 10   # MOVE steps without progress before a waypoint is declared unreachable
 
 
 def move_to_waypoint(fb, target_pc, hold_s, logger, opti,
@@ -121,6 +122,7 @@ def move_to_waypoint(fb, target_pc, hold_s, logger, opti,
     # ── Phase 1: move toward target ──────────────────────────
     max_iters = 5000
     import random
+    stall = 0
     for _ in range(max_iters):
         if _stopped():
             return
@@ -131,6 +133,7 @@ def move_to_waypoint(fb, target_pc, hold_s, logger, opti,
 
         d         = target_pc - fb.pc
         direction = d / (np.linalg.norm(d) + 1e-12)
+        pc_before = fb.pc.copy()
         pwm       = fb.step(direction)
 
         opti_sample = opti.get_latest() if opti is not None else None
@@ -141,6 +144,17 @@ def move_to_waypoint(fb, target_pc, hold_s, logger, opti,
         if plot_handles is not None:
             _update_plot(fb, opti, opti_sample, opti_trail_buf,
                          opti_origin_m, optitrack_init_ref, recorder, opti_signs)
+
+        # Target outside the reachable workspace (e.g. a bellow at the PWM limit):
+        # step() keeps fb.pc on the workspace boundary -> stop instead of looping.
+        if np.linalg.norm(fb.pc - pc_before) < 1e-3:
+            stall += 1
+            if stall >= STALL_STEPS:
+                print(f"  [move] target {np.round(target_pc, 1)} is outside the workspace -- "
+                      f"stopped {dist:.1f} mm short at {np.round(fb.pc, 1)} (PWM {pwm}); holding")
+                break
+        else:
+            stall = 0
 
     # ── Phase 2: hold at target ───────────────────────────────────
     t_hold_end = time.perf_counter() + hold_s
@@ -215,10 +229,10 @@ def main():
     ap.add_argument("--baud",           type=int, default=115200)
     ap.add_argument("--pwm-min",        type=int, default=0)
     ap.add_argument("--pwm-max",        type=int, default=26)
-    ap.add_argument("--pressure-model", choices=["learned", "linear"], default="linear",
-                    help="'learned' (pkl) or 'linear' (a*pwm+b).")
+    ap.add_argument("--pressure-model", choices=["learned", "linear", "direct"], default="direct",
+                    help="'learned' (pkl), 'linear' (a*pwm+b) or 'direct' (fitted flowbot/pwm2length.json).")
     ap.add_argument("--no-plot",        action="store_true")
-    ap.add_argument("--optitrack", "-opt", action="store_true", default=True)
+    ap.add_argument("--no_optitrack", "-no_opt", action="store_true")
     ap.add_argument("--max-pos-speed",  type=float, default=30.0,
                     help="Max task-space speed in mm/s (default 50).")
     ap.add_argument("--record",         action="store_true",
@@ -239,6 +253,9 @@ def main():
                     help="For tasks with forward+reverse waypoints (e.g. lemniscate), "
                          "only do the reverse (inner→outer) half.")
     # ── Frame alignment ──────────────────────────────────────────
+    ap.add_argument("--opti_alpha", type=float, default=-1.7130938553348356,
+                    help="OptiTrack frame rotation about Z (deg). Must match the value used when "
+                         "collecting the proprioception data (collect_free_human --opti_alpha).")
     ap.add_argument("--opti_signs", type=float, nargs=3, default=[1.0, 1.0, 1.0],
                     metavar=("SX", "SY", "SZ"),
                     help="Sign per axis for optitrack display and logging (default: 1 1 1).")
@@ -261,6 +278,8 @@ def main():
                     help="[mpc] Control effort weight.")
     ap.add_argument("--compensate-mpc-iter", type=int,  default=20,
                     help="[mpc] Number of Adam steps per tick.")
+    ap.add_argument("--suction", '-su', action="store_true",
+                            help="Turn on suction during data collection (default off).")
     args = ap.parse_args()
 
     # ── Load task ───────────────────────────────────────────────
@@ -301,12 +320,13 @@ def main():
     optitrack_init_ref  = [True]   # mutable so helpers can update it
     opti_trail_buf      = []
 
-    if args.optitrack:
+    if not args.no_optitrack:
         opti = MotiveNatNetReader(
             server_ip="150.65.146.84",
             local_ip="150.65.146.84",
             use_multicast=False,
             rigid_body_id=1,
+            alpha=np.deg2rad(args.opti_alpha),   # same frame as collect_free_human / demo_live
         )
         opti.start()
         time.sleep(1.0)
@@ -328,6 +348,12 @@ def main():
     if "reverse" in _gw_sig.parameters:
         _gw_kwargs["reverse"] = args.reverse
     waypoints = task_mod.get_waypoints(fb, **_gw_kwargs)
+    _out = [i for i, (p, _) in enumerate(waypoints)
+            if not fb.ws.is_inside_workspace(np.asarray(p, dtype=float).reshape(3,), fb.tri)]
+    if _out:
+        print(f"[task] WARNING: {len(_out)}/{len(waypoints)} waypoints are outside the "
+              f"{args.pressure_model} workspace (PWM {args.pwm_min}-{args.pwm_max}); the robot stops "
+              f"at the boundary there. Waypoint #: {[i + 1 for i in _out]}")
     print(f"[task] '{task_name}'  {len(waypoints)} waypoints  x{args.repeat} repeats")
     print(f"[task] Pressure model : {args.pressure_model}")
     print(f"[task] Output CSV     : {out_path}")
@@ -426,7 +452,9 @@ def main():
     waypoint_count = 0                  # counts executed non-home waypoints
 
     try:
-        fb.step(np.array([0.0, 0.0, 15.0])) 
+        fb.step(np.array([0.0, 0.0, 5.0]))
+        if args.suction:
+            fb.suction() 
         input("   Press Enter when ready to begin... ")
         for rep in range(args.repeat):
             if stop_event.is_set():
@@ -457,7 +485,15 @@ def main():
 
     except KeyboardInterrupt:
         print("\nInterrupted by user.")
+        if args.suction:
+            input("Press Enter to exit...")
+            time.sleep(2.0)
+            fb.release()
     finally:
+        if args.suction:
+            input("Press Enter to exit...")
+            time.sleep(2.0)
+            fb.release()
         logger.close()
         if recorder is not None:
             recorder.close()
@@ -465,6 +501,7 @@ def main():
             plot_path = out_path.replace(".csv", ".eps")
             fb.fig.savefig(plot_path, dpi=300, bbox_inches="tight")
             print(f"Plot saved to: {plot_path}")
+        
         fb.stop()
         if opti is not None:
             opti.stop()

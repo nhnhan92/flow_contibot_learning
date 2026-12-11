@@ -208,23 +208,13 @@ if __name__ == "__main__":
     from pathlib import Path
     FILE_DIR = os.path.dirname(os.path.abspath(__file__))
     sys.path.insert(0, os.path.dirname(FILE_DIR))
-    from kinematic_modeling import Flow_driven_bellow
-    from flowbot.kinematic_modeling_linear import Flow_driven_bellow_linear
-    from flowbot.pwm2flow import Pwm2FlowModel
-    from flowbot.pressure_flow_model import Flow2PressModel, Press2FlowModel
-    from learning.hardware import flowbot
-    pwm2flow   = Pwm2FlowModel.load(  Path(FILE_DIR) / "pwm2flow.pkl")
-    flow2press = Flow2PressModel.load( Path(FILE_DIR) / "flow2press.pkl")
-    press2flow = Press2FlowModel.load( Path(FILE_DIR) / "press2flow.pkl")
-
-    _k_model = lambda deltal: 0.18417922367667078 + 0.1511268093994831 * (1.0 - np.exp(-0.18801952663756039 * deltal))
-    _common = dict(D_in=5, D_out=16.5, l0=82, d=28.17, lb=0.0, lu=13.5,
-                    k_model=_k_model, a_delta=0, b_delta=0)
-    robot = Flow_driven_bellow_linear(
-                    **_common,
-                    a_pwm2press=0.004227,
-                    b_pwm2press=0.012059,
-                )
+    import argparse
+    from learning.hardware.flowbot import build_kinematic_model
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--pressure_model", choices=["linear", "learned", "direct"], default="linear",
+                    help="'linear' (a*pwm+b), 'learned' (pkl) or 'direct' (fitted flowbot/pwm2length.json)")
+    args = ap.parse_args()
+    robot = build_kinematic_model(args.pressure_model)
     # 1) Build workspace point cloud
     workspace = workspace_using_fwdmodel(robot=robot,pwm_min=1, pwm_max=26, l_s=100.0)
     # Boundary info for each workspace
